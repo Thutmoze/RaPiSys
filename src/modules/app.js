@@ -7578,6 +7578,7 @@ pageRenderers.updates = (() => {
     if (p === 'gh') return link('https://github.com/cli/cli/releases', 'GitHub CLI releases');
     if (p === 'code' || p === 'code-insiders') return link('https://code.visualstudio.com/updates', 'VS Code release notes');
     if (p === 'cloudflared') return link('https://github.com/cloudflare/cloudflared/releases', 'cloudflared releases');
+    if (p === 'claude-desktop') return link('https://claude.com/docs/cowork/changelog', 'Claude Desktop release notes');
     return 'Check the project\'s own release page for what changed.';
   }
 

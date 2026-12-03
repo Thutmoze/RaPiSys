@@ -7,6 +7,7 @@
  */
 
 import { agentCall, agentConfigured } from '../core/agent-client.js';
+import { hasVendorChangelog, fetchVendorChangelog } from './vendor-changelogs.js';
 
 // --- Debian version comparison (dpkg algorithm, sufficient subset) ----------
 function parseVer(v) {
@@ -306,7 +307,7 @@ export function parsePackageAbout(pkg, raw = {}) {
   };
 }
 
-export function createUpdatesCollector({ updatesRepo } = {}) {
+export function createUpdatesCollector({ updatesRepo, vendorFetch = fetchVendorChangelog } = {}) {
   async function refresh(onProgress) {
     // Fast refresh: apt-get update + list. Security is detected lazily when a
     // changelog is viewed (the RPi repo offers no -security pocket and no
@@ -417,15 +418,37 @@ export function createUpdatesCollector({ updatesRepo } = {}) {
     catch { return null; }
   }
 
+  // Vendor packages that ship no Debian changelog (see vendor-changelogs.js):
+  // read the vendor's published release notes instead, up to apt's candidate.
+  // Stored like any other candidate changelog. Null when not a vendor package
+  // or the fetch failed, so callers fall through to the normal apt paths.
+  async function vendorChangelog(pkg) {
+    if (!hasVendorChangelog(pkg)) return null;
+    const cand = candidateOf(pkg);
+    try {
+      const keep = cand ? (v) => vercmp(v, cand) <= 0 : null;
+      const r = await vendorFetch(pkg, { keep });
+      if (!r || !r.changelog) return null;
+      const ver = cand || r.newestVersion;
+      updatesRepo?.saveChangelog?.(pkg, ver, r.changelog);
+      updatesRepo?.saveReleaseDate?.(pkg, ver, parseChangelogReleaseDate(r.changelog));
+      return { changelog: r.changelog, candidateVersion: ver, source: 'candidate', vendorUrl: r.url };
+    } catch { return null; }
+  }
+
   async function changelog(pkg, candidate = true) {
     if (!agentConfigured()) return { changelog: 'agent unavailable' };
     if (candidate) {
       const cand = candidateOf(pkg);
       // 1) DB cache first — any prior successful fetch (range or full download).
       const stored = updatesRepo?.getChangelog?.(pkg, cand);
-      if (stored && stored.none) return { changelog: '', candidateVersion: cand, source: 'none', none: true };
       if (stored && stored.changelog) return { changelog: stored.changelog, candidateVersion: stored.candidateVersion || cand, source: 'candidate' };
-      // 2) range-fetch (cheap); store on success.
+      // 2) vendor release notes, ahead of a stored "no changelog" verdict
+      // (apt has nothing for these packages, so that verdict is expected).
+      const v = await vendorChangelog(pkg);
+      if (v) return v;
+      if (stored && stored.none) return { changelog: '', candidateVersion: cand, source: 'none', none: true };
+      // 3) range-fetch (cheap); store on success.
       try {
         const r = await agentCall('apt.changelogRange', { pkg }, null, 50000);
         if (r && r.changelog) { updatesRepo?.saveChangelog?.(pkg, r.candidateVersion || cand, r.changelog); updatesRepo?.saveReleaseDate?.(pkg, r.candidateVersion || cand, parseChangelogReleaseDate(r.changelog)); return r; }
@@ -437,6 +460,9 @@ export function createUpdatesCollector({ updatesRepo } = {}) {
 
   // Full download with progress (for big packages whose docs are past budget).
   async function changelogFull(pkg, onProgress) {
+    // vendor notes need no 190 MB download (the .deb has no changelog anyway)
+    const v = await vendorChangelog(pkg);
+    if (v) return v;
     if (!agentConfigured()) throw new Error('host agent required');
     const r = await agentCall('apt.changelogFull', { pkg },
       (line) => { try { onProgress?.(JSON.parse(line)); } catch { /* */ } }, 200000);
@@ -457,7 +483,7 @@ export function createUpdatesCollector({ updatesRepo } = {}) {
       try {
         // range-fetch only — cheap. Giants whose docs are past budget return
         // empty and are simply left untagged (user can download individually).
-        const r = await agentCall('apt.changelogRange', { pkg }, null, 50000);
+        const r = (await vendorChangelog(pkg)) || await agentCall('apt.changelogRange', { pkg }, null, 50000);
         if (r && r.changelog) {
           const head = newerThanInstalledWindow(r.changelog, installedMap?.[pkg], r.candidateVersion);
           const cves = new Set((head.match(/CVE-\d{4}-\d+/g) || [])).size;
