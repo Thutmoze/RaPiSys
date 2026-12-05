@@ -6,7 +6,8 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
-  parseBoldVersionMarkdown, entriesToDebianChangelog, fetchVendorChangelog, hasVendorChangelog,
+  parseBoldVersionMarkdown, markdownToDebianLines, entriesToDebianChangelog, fetchVendorChangelog, hasVendorChangelog,
+  parseRssReleases, parseGithubAtom, htmlToDebianLines, discoverSource, versionFromTag, VENDOR_CHANGELOGS,
 } from '../server/collectors/vendor-changelogs.js';
 import { createUpdatesCollector, newerThanInstalledWindow } from '../server/collectors/updates.js';
 
@@ -69,7 +70,7 @@ describe('parseBoldVersionMarkdown', () => {
 });
 
 describe('entriesToDebianChangelog', () => {
-  const text = entriesToDebianChangelog(parseBoldVersionMarkdown(MD),
+  const text = entriesToDebianChangelog(parseBoldVersionMarkdown(MD).map((e) => ({ ...e, body: markdownToDebianLines(e.lines) })),
     { pkg: 'claude-desktop', maintainer: 'Anthropic PBC <support@anthropic.com>', source: 'claude.com' });
 
   it('writes Debian headers, sections, bullets and trailers', () => {
@@ -136,5 +137,110 @@ describe('updates collector uses vendor notes', () => {
     const c = createUpdatesCollector({ updatesRepo: repo('18.19841.1'), vendorFetch: async () => { throw new Error('offline'); } });
     // no agent configured in tests: the normal path reports that, proving the fall-through
     await expect(c.changelogFull('claude-desktop')).rejects.toThrow(/host agent required/);
+  });
+});
+
+// Shapes of tailscale.com/changelog/index.xml: one item per product release.
+const RSS = `<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>Changelog on Tailscale</title>
+<item><title>Tailscale Kubernetes Operator v1.106.4</title><pubDate>Fri, 04 Dec 2026 00:00:00 GMT</pubDate>
+<description>&lt;p&gt;Operator notes.&lt;/p&gt;</description></item>
+<item><title>Tailscale v1.106.4</title><pubDate>Thu, 03 Dec 2026 00:00:00 GMT</pubDate>
+<description>&lt;h5&gt;All Platforms&lt;/h5&gt;
+&lt;ul&gt;
+&lt;li&gt;New: &lt;a href=&quot;/docs/x&quot;&gt;&lt;code&gt;tailscale status --verbose&lt;/code&gt;&lt;/a&gt; shows a label &amp;amp; more.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h5&gt;Linux&lt;/h5&gt;
+&lt;ul&gt;&lt;li&gt;Fixed: one thing.&lt;ul&gt;&lt;li&gt;detail&lt;/li&gt;&lt;/ul&gt;&lt;/li&gt;&lt;/ul&gt;</description></item>
+<item><title>Tailscale v1.104.7</title><pubDate>Tue, 24 Nov 2026 00:00:00 GMT</pubDate>
+<description><![CDATA[<p>Older release.</p>]]></description></item>
+</channel></rss>`;
+
+const ATOM = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Release notes from telegraf</title>
+<entry><updated>2026-11-23T18:00:00Z</updated>
+<link rel="alternate" type="text/html" href="https://github.com/influxdata/telegraf/releases/tag/v1.40.4"/>
+<title>v1.40.4</title>
+<content type="html">&lt;h3&gt;Bugfixes&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;#20074 disk-buffer fix&lt;/li&gt;&lt;/ul&gt;</content></entry>
+<entry><updated>2026-11-02T18:00:00Z</updated>
+<link rel="alternate" type="text/html" href="https://github.com/influxdata/telegraf/releases/tag/v1.40.3"/>
+<title>v1.40.3</title><content type="html">&lt;p&gt;Older.&lt;/p&gt;</content></entry>
+</feed>`;
+
+describe('feed readers', () => {
+  it('reads only the client releases from an RSS feed', () => {
+    const e = parseRssReleases(RSS, VENDOR_CHANGELOGS.tailscale.titleRe);
+    expect(e.map((x) => x.version)).toEqual(['1.106.4', '1.104.7']);
+    expect(e[0].date).toBe('2026-12-03');
+    expect(e[0].body).toEqual([
+      '  [ All Platforms ]', '  * New: tailscale status --verbose shows a label & more.', '',
+      '  [ Linux ]', '  * Fixed: one thing.', '    - detail',
+    ]);
+    expect(e[1].body).toEqual(['  Older release.']);
+  });
+
+  it('reads a GitHub releases feed', () => {
+    const e = parseGithubAtom(ATOM);
+    expect(e.map((x) => [x.version, x.date])).toEqual([['1.40.4', '2026-11-23'], ['1.40.3', '2026-11-02']]);
+    expect(e[0].body).toEqual(['  [ Bugfixes ]', '  * #20074 disk-buffer fix']);
+  });
+
+  it('takes versions from release tags', () => {
+    expect(versionFromTag('v1.2.3')).toBe('1.2.3');
+    expect(versionFromTag('telegraf-1.40.4')).toBe('1.40.4');
+    expect(versionFromTag('nightly')).toBeNull();
+  });
+
+  it('flattens HTML without losing text', () => {
+    expect(htmlToDebianLines('<p>One <b>two</b><br>three</p><p>&#x2713; four</p>')).toEqual(['  One two', '  three', '', '  ✓ four']);
+  });
+});
+
+describe('discoverSource', () => {
+  it('uses a GitHub Homepage', () => {
+    const s = discoverSource('https://github.com/influxdata/telegraf', 'InfluxData <support@influxdb.com>');
+    expect(s).toMatchObject({ url: 'https://github.com/influxdata/telegraf/releases.atom', format: 'github-atom', maintainer: 'InfluxData <support@influxdb.com>' });
+    expect(discoverSource('https://github.com/cli/cli/tree/trunk').url).toBe('https://github.com/cli/cli/releases.atom');
+  });
+
+  it('ignores other homepages and odd paths', () => {
+    expect(discoverSource('https://www.tailscale.com')).toBeNull();
+    expect(discoverSource('https://github.com/onlyowner')).toBeNull();
+    expect(discoverSource('https://github.com/a/..')).toBeNull();
+    expect(discoverSource('https://evil.example/github.com/a/b')).toBeNull();
+  });
+
+  it('feeds a discovered source through fetchVendorChangelog', async () => {
+    const r = await fetchVendorChangelog('telegraf', { source: discoverSource('https://github.com/influxdata/telegraf', 'InfluxData <support@influxdb.com>'), fetchImpl: async () => ({ ok: true, status: 200, text: async () => ATOM }) });
+    expect(r.changelog.split('\n')[0]).toBe('telegraf (1.40.4) stable; release notes from github.com');
+    expect(r.changelog).toMatch(/^ -- InfluxData <support@influxdb\.com> {2}Mon, 23 Nov 2026 00:00:00 \+0000$/m);
+  });
+});
+
+describe('tailscale through the collector', () => {
+  it('returns the RSS notes up to the candidate and stores them', async () => {
+    const saved = {};
+    const updatesRepo = {
+      getCache: () => ({ updates: [{ package: 'tailscale', installed: '1.104.7', candidate: '1.106.4' }] }),
+      saveChangelog: (pkg, cand, cl) => { saved[pkg] = { cand, cl }; },
+      saveReleaseDate: () => {},
+    };
+    const vendorFetch = (pkg, opts) => fetchVendorChangelog(pkg, { ...opts, fetchImpl: async () => ({ ok: true, status: 200, text: async () => RSS }) });
+    const r = await createUpdatesCollector({ updatesRepo, vendorFetch }).changelogFull('tailscale');
+    expect(r.candidateVersion).toBe('1.106.4');
+    expect(newerThanInstalledWindow(r.changelog, '1.104.7', '1.106.4')).toMatch(/^tailscale \(1\.106\.4\)/);
+    expect(saved.tailscale.cand).toBe('1.106.4');
+  });
+
+  it('does not store notes that lag behind apt, so they are fetched again', async () => {
+    const saved = {};
+    const updatesRepo = {
+      getCache: () => ({ updates: [{ package: 'tailscale', installed: '1.104.7', candidate: '1.108.0' }] }),
+      saveChangelog: (pkg) => { saved[pkg] = true; }, saveReleaseDate: () => {},
+    };
+    const vendorFetch = (pkg, opts) => fetchVendorChangelog(pkg, { ...opts, fetchImpl: async () => ({ ok: true, status: 200, text: async () => RSS }) });
+    const r = await createUpdatesCollector({ updatesRepo, vendorFetch }).changelogFull('tailscale');
+    expect(r.changelog).toMatch(/\(1\.106\.4\)/);      // still shown
+    expect(saved.tailscale).toBeUndefined();            // but not cached
   });
 });

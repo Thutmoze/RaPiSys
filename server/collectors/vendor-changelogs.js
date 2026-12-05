@@ -7,28 +7,78 @@
  * into Debian changelog text, so the Updates changelog view (version list,
  * new-entry highlighting, release date, CVE count) works unchanged.
  *
- * Only packages listed here are fetched, each from one fixed HTTPS URL.
+ * Two ways a package gets a source:
+ *  - VENDOR_CHANGELOGS: known vendors, tried before apt (apt has nothing).
+ *  - discovery: when apt finds no changelog and the package's Homepage is a
+ *    GitHub repository, that repository's releases feed. This is the public
+ *    Atom feed on github.com, not the REST API, so it does not use the
+ *    shared 60/h unauthenticated API budget.
+ *
+ * Every source is one fixed HTTPS URL; package names never reach a URL
+ * except as a GitHub owner/repo taken from apt's own Homepage field.
  */
+
+const githubReleases = (repo, extra = {}) => ({
+  url: `https://github.com/${repo}/releases.atom`, format: 'github-atom', source: 'github.com', ...extra,
+});
 
 export const VENDOR_CHANGELOGS = {
   // Anthropic's apt repo ships only a copyright file. The official release
-  // notes are published as Markdown: one `**vX.Y.Z**` line per release, an ISO
-  // date line, then paragraphs and `**General**` / `**Code**` / ... sections.
+  // notes are Markdown: one `**vX.Y.Z**` line per release, an ISO date line,
+  // then paragraphs and `**General**` / `**Code**` / ... sections.
   'claude-desktop': {
     url: 'https://claude.com/docs/cowork/changelog.md',
     format: 'bold-version-md',
     maintainer: 'Anthropic PBC <support@anthropic.com>',
     source: 'claude.com',
   },
+  // Tailscale's package has no /usr/share/doc at all, and its GitHub releases
+  // only point at tailscale.com/changelog. That page's RSS feed has one item
+  // per client release titled "Tailscale vX.Y.Z" (other products, such as
+  // the Kubernetes operator, carry their own titles and are skipped).
+  tailscale: {
+    url: 'https://tailscale.com/changelog/index.xml',
+    format: 'rss',
+    titleRe: /^Tailscale v?(\d+(?:\.\d+)+)$/,
+    maintainer: 'Tailscale Inc <info@tailscale.com>',
+    source: 'tailscale.com',
+  },
+  // GitHub CLI's Homepage is cli.github.com, so discovery can't find it.
+  gh: githubReleases('cli/cli', { maintainer: 'GitHub <opensource@github.com>' }),
 };
 
 export function hasVendorChangelog(pkg) {
   return Object.prototype.hasOwnProperty.call(VENDOR_CHANGELOGS, String(pkg || ''));
 }
 
-const VERSION_RE = /^\*\*v(\d+(?:\.\d+)+)\*\*\s*$/;
-const BOLD_LINE_RE = /^\*\*([^*]+)\*\*\s*$/;
-const DATE_RE = /^(\d{4}-\d{2}-\d{2})\s*$/;
+/**
+ * A releases-feed source for a package whose apt Homepage is a GitHub repo
+ * (https://github.com/<owner>/<repo>[/...]). Null for anything else.
+ */
+export function discoverSource(homepage, maintainer) {
+  const m = String(homepage || '').match(/^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})(?:[/#?]|$)/);
+  if (!m) return null;
+  const repo = m[2].replace(/\.git$/, '');
+  if (!repo || repo === '.' || repo === '..') return null;
+  return githubReleases(`${m[1]}/${repo}`, maintainer ? { maintainer } : {});
+}
+
+// --- text helpers -----------------------------------------------------------
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', hellip: '…', mdash: '-', ndash: '-' };
+function decodeEntities(s) {
+  return String(s).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (all, e) => {
+    if (e[0] === '#') {
+      const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : all;
+    }
+    return ENTITIES[e.toLowerCase()] ?? all;
+  });
+}
+const unCdata = (s) => String(s || '').replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, '$1');
+const xmlText = (s) => decodeEntities(unCdata(s)).trim();
+const tagOf = (block, name) => { const m = block.match(new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)</${name}>`, 'i')); return m ? m[1] : ''; };
+const isoDay = (s) => { const t = Date.parse(String(s || '').trim()); return Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : null; };
 
 // Inline Markdown to plain text: links keep their text, bold markers go.
 function plainInline(s) {
@@ -38,11 +88,75 @@ function plainInline(s) {
     .replace(/\*\*([^*]+)\*\*/g, '$1');
 }
 
+function tidy(out) {
+  const r = [];
+  for (const l of out) { if (l === '' && (r.length === 0 || r[r.length - 1] === '')) continue; r.push(l); }
+  while (r.length && r[r.length - 1] === '') r.pop();
+  return r;
+}
+
+// Markdown body lines -> indented Debian changelog lines.
+export function markdownToDebianLines(lines) {
+  const out = [];
+  for (const raw of lines) {
+    const line = String(raw).replace(/\s+$/, '');
+    if (!line.trim()) { out.push(''); continue; }
+    const section = line.match(/^\*\*([^*]+)\*\*\s*$/) || line.match(/^#{1,6}\s+(.*)$/);
+    if (section) { out.push(`  [ ${plainInline(section[1]).trim()} ]`); continue; }
+    const bullet = line.match(/^(\s*)[*-]\s+(.*)$/);
+    if (bullet) {
+      const depth = Math.floor(bullet[1].replace(/\t/g, '  ').length / 2);
+      out.push(depth ? `${'  '.repeat(depth + 1)}- ${plainInline(bullet[2])}` : `  * ${plainInline(bullet[2])}`);
+      continue;
+    }
+    out.push(`  ${plainInline(line.trim())}`);
+  }
+  return tidy(out);
+}
+
+// Release-note HTML (feeds) -> indented Debian changelog lines. Headings
+// become "[ Title ]", list items bullets (nested ones dashes), paragraphs
+// plain lines; every other tag is dropped and its text kept.
+export function htmlToDebianLines(html) {
+  const out = [];
+  let depth = 0, buf = '', bullet = false;
+  const flush = () => {
+    const t = decodeEntities(buf).replace(/\s+/g, ' ').trim();
+    buf = '';
+    if (!t) { bullet = false; return; }
+    out.push(bullet ? (depth > 1 ? `${'  '.repeat(depth)}- ${t}` : `  * ${t}`) : `  ${t}`);
+    bullet = false;
+  };
+  const re = /<(\/?)([a-z][a-z0-9]*)\b[^>]*?>|([^<]+)/gi;
+  let m;
+  while ((m = re.exec(String(html || '')))) {
+    if (m[3] != null) { buf += m[3]; continue; }
+    const close = m[1] === '/'; const tag = m[2].toLowerCase();
+    if (/^h[1-6]$/.test(tag)) {
+      if (!close) { flush(); } else {
+        const t = decodeEntities(buf).replace(/\s+/g, ' ').trim(); buf = '';
+        if (t) { if (out.length) out.push(''); out.push(`  [ ${t} ]`); }
+      }
+    } else if (tag === 'ul' || tag === 'ol') { flush(); depth = Math.max(0, depth + (close ? -1 : 1)); if (close && depth === 0) out.push(''); }
+    else if (tag === 'li') { flush(); if (!close) bullet = true; }
+    else if (tag === 'p' || tag === 'div' || tag === 'pre' || tag === 'blockquote') { flush(); if (close && depth === 0) out.push(''); }
+    else if (tag === 'br') { flush(); }
+  }
+  flush();
+  return tidy(out);
+}
+
+// --- format readers: text -> [{ version, date, body: debianLines[] }] -------
+
+const BOLD_LINE_RE = /^\*\*([^*]+)\*\*\s*$/;
+const VERSION_RE = /^\*\*v(\d+(?:\.\d+)+)\*\*\s*$/;
+const DATE_RE = /^(\d{4}-\d{2}-\d{2})\s*$/;
+
 /**
- * Parse the bold-version Markdown into entries, newest first:
- * [{ version, date, lines }]. A top-level block is a bold line followed by a
- * date line; blocks whose bold line isn't a version (announcements such as
- * "Coming soon: ...") end the previous entry and are skipped.
+ * Bold-version Markdown (Claude Desktop): a top-level block is a bold line
+ * followed by a date line; blocks whose bold line isn't a version
+ * (announcements such as "Coming soon: ...") end the previous entry and are
+ * skipped. Returns raw Markdown lines per entry.
  */
 export function parseBoldVersionMarkdown(md) {
   const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
@@ -51,15 +165,14 @@ export function parseBoldVersionMarkdown(md) {
   let cur = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const bold = line.match(BOLD_LINE_RE);
-    if (bold) {
+    if (BOLD_LINE_RE.test(line)) {
       const n = nextNonBlank(i);
       const dateM = n >= 0 ? lines[n].match(DATE_RE) : null;
       const ver = line.match(VERSION_RE);
-      if (ver || dateM) {                       // a top-level block starts here
+      if (ver || dateM) {
         cur = ver ? { version: ver[1], date: dateM ? dateM[1] : null, lines: [] } : null;
         if (cur) entries.push(cur);
-        if (dateM) i = n;                       // the date line is consumed
+        if (dateM) i = n;
         continue;
       }
     }
@@ -68,31 +181,48 @@ export function parseBoldVersionMarkdown(md) {
   return entries;
 }
 
-// One entry's body as indented Debian changelog lines.
-function bodyToDebian(lines) {
+// RSS 2.0: items whose title matches cfg.titleRe (group 1 = version).
+export function parseRssReleases(xml, titleRe) {
   const out = [];
-  for (const raw of lines) {
-    const line = raw.replace(/\s+$/, '');
-    if (!line.trim()) { if (out.length && out[out.length - 1] !== '') out.push(''); continue; }
-    const section = line.match(BOLD_LINE_RE);
-    if (section) { out.push(`  [ ${plainInline(section[1]).trim()} ]`); continue; }
-    const bullet = line.match(/^(\s*)[*-]\s+(.*)$/);
-    if (bullet) {
-      const depth = Math.floor(bullet[1].replace(/\t/g, '  ').length / 2);
-      out.push(depth ? `${'  '.repeat(depth + 1)}- ${plainInline(bullet[2])}` : `  * ${plainInline(bullet[2])}`);
-      continue;
-    }
-    if (/^#{1,6}\s/.test(line)) { out.push(`  [ ${plainInline(line.replace(/^#+\s*/, '')).trim()} ]`); continue; }
-    out.push(`  ${plainInline(line.trim())}`);
+  for (const [, item] of String(xml || '').matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)) {
+    const m = xmlText(tagOf(item, 'title')).match(titleRe);
+    if (!m) continue;
+    out.push({ version: m[1], date: isoDay(xmlText(tagOf(item, 'pubDate'))), body: htmlToDebianLines(xmlText(tagOf(item, 'description'))) });
   }
-  while (out.length && out[0] === '') out.shift();
-  while (out.length && out[out.length - 1] === '') out.pop();
   return out;
 }
 
-// RFC 2822 date for the trailer line, from an ISO day (midnight UTC).
-function trailerDate(isoDay) {
-  const t = Date.parse(`${isoDay}T00:00:00Z`);
+// Version from a release tag: "v1.2.3", "telegraf-1.2.3", "release/1.2.3".
+export function versionFromTag(tag) {
+  const m = String(tag || '').match(/(\d+(?:\.\d+)+(?:[-.~+]?[0-9A-Za-z.]*)?)$/);
+  return m ? m[1] : null;
+}
+
+// GitHub releases Atom feed (newest 10 releases).
+export function parseGithubAtom(xml) {
+  const out = [];
+  for (const [, entry] of String(xml || '').matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) {
+    const href = (entry.match(/<link\b[^>]*href="([^"]+)"/i) || [])[1] || '';
+    const tag = decodeURIComponent((href.match(/\/releases\/tag\/([^/?#]+)/) || [])[1] || '') || xmlText(tagOf(entry, 'title'));
+    const version = versionFromTag(tag);
+    if (!version) continue;
+    const date = isoDay(xmlText(tagOf(entry, 'updated')));
+    out.push({ version, date, body: htmlToDebianLines(xmlText(tagOf(entry, 'content'))) });
+  }
+  return out;
+}
+
+function readEntries(cfg, text) {
+  if (cfg.format === 'bold-version-md') return parseBoldVersionMarkdown(text).map((e) => ({ version: e.version, date: e.date, body: markdownToDebianLines(e.lines) }));
+  if (cfg.format === 'rss') return parseRssReleases(text, cfg.titleRe);
+  if (cfg.format === 'github-atom') return parseGithubAtom(text);
+  return [];
+}
+
+// --- Debian changelog output ------------------------------------------------
+
+function trailerDate(day) {
+  const t = Date.parse(`${day}T00:00:00Z`);
   return Number.isFinite(t) ? new Date(t).toUTCString().replace(/GMT$/, '+0000') : null;
 }
 
@@ -105,35 +235,35 @@ function trailerDate(isoDay) {
  *    -- Maintainer <mail>  Tue, 01 Dec 2026 00:00:00 +0000
  */
 export function entriesToDebianChangelog(entries, { pkg, maintainer, source }) {
+  const who = maintainer || `${source} <noreply@${source}>`;
   return entries.map((e) => {
-    const body = bodyToDebian(e.lines);
     const when = e.date ? trailerDate(e.date) : null;
     return [
       `${pkg} (${e.version}) stable; release notes from ${source}`,
       '',
-      ...(body.length ? body : ['  * No details published.']),
+      ...(e.body && e.body.length ? e.body : ['  * No details published.']),
       '',
-      ...(when ? [` -- ${maintainer}  ${when}`, ''] : []),
+      ...(when ? [` -- ${who}  ${when}`, ''] : []),
     ].join('\n');
   }).join('\n').replace(/\n+$/, '\n');
 }
 
 /**
- * Fetch and convert a vendor changelog. `keep(version)` filters entries
- * (the collector drops versions newer than apt's candidate, which apt can't
- * install yet); `limit` caps how many entries are returned.
- * Resolves to { changelog, newestVersion } or null when nothing usable came back.
+ * Fetch and convert release notes. `source` overrides the registry (used for
+ * discovered GitHub repos). `keep(version)` filters entries (the collector
+ * drops versions newer than apt's candidate); `limit` caps the count.
+ * Resolves to { changelog, versions, url } or null when no entry is usable.
  */
-export async function fetchVendorChangelog(pkg, { fetchImpl = globalThis.fetch, keep = null, limit = 30, timeoutMs = 15000 } = {}) {
-  const cfg = VENDOR_CHANGELOGS[pkg];
+export async function fetchVendorChangelog(pkg, { source = null, fetchImpl = globalThis.fetch, keep = null, limit = 30, timeoutMs = 15000 } = {}) {
+  const cfg = source || VENDOR_CHANGELOGS[pkg];
   if (!cfg || typeof fetchImpl !== 'function') return null;
-  const res = await fetchImpl(cfg.url, { signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'text/markdown, text/plain;q=0.9' } });
+  const res = await fetchImpl(cfg.url, { signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'text/markdown, application/rss+xml, application/atom+xml, text/xml;q=0.9, text/plain;q=0.8' } });
   if (!res || !res.ok) throw new Error(`release notes fetch failed (HTTP ${res ? res.status : '?'})`);
   const text = await res.text();
   if (text.length > 8 * 1024 * 1024) throw new Error('release notes too large');
-  let entries = parseBoldVersionMarkdown(text);
+  let entries = readEntries(cfg, text);
   if (keep) entries = entries.filter((e) => keep(e.version));
   entries = entries.slice(0, limit);
   if (!entries.length) return null;
-  return { changelog: entriesToDebianChangelog(entries, { pkg, ...cfg }), newestVersion: entries[0].version, url: cfg.url };
+  return { changelog: entriesToDebianChangelog(entries, { pkg, ...cfg }), versions: entries.map((e) => e.version), newestVersion: entries[0].version, url: cfg.url };
 }

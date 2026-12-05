@@ -7,7 +7,7 @@
  */
 
 import { agentCall, agentConfigured } from '../core/agent-client.js';
-import { hasVendorChangelog, fetchVendorChangelog } from './vendor-changelogs.js';
+import { hasVendorChangelog, discoverSource, fetchVendorChangelog } from './vendor-changelogs.js';
 
 // --- Debian version comparison (dpkg algorithm, sufficient subset) ----------
 function parseVer(v) {
@@ -418,20 +418,45 @@ export function createUpdatesCollector({ updatesRepo, vendorFetch = fetchVendorC
     catch { return null; }
   }
 
-  // Vendor packages that ship no Debian changelog (see vendor-changelogs.js):
-  // read the vendor's published release notes instead, up to apt's candidate.
-  // Stored like any other candidate changelog. Null when not a vendor package
-  // or the fetch failed, so callers fall through to the normal apt paths.
-  async function vendorChangelog(pkg) {
-    if (!hasVendorChangelog(pkg)) return null;
+  // Release-notes source found from apt's own Homepage field (a GitHub repo),
+  // for packages outside the vendor registry. Null when there is none.
+  async function discoveredSource(pkg) {
+    if (!agentConfigured()) return null;
+    try {
+      const r = await agentCall('apt.pkgInfo', { pkg }, null, 30000);
+      const stanza = String(r?.show || '').split(/\n\s*\n/)[0];
+      const field = (k) => ((stanza.match(new RegExp(`^${k}:[ \\t]*(.+)$`, 'mi')) || [])[1] || '').trim();
+      return discoverSource(field('Homepage'), field('Maintainer'));
+    } catch { return null; }
+  }
+
+  // Packages that ship no Debian changelog (see vendor-changelogs.js): read
+  // the vendor's published release notes instead, up to apt's candidate.
+  // Registry packages always qualify; `discover` also tries the package's
+  // GitHub Homepage (used only once apt has found nothing). Null when there
+  // is no source or the fetch failed, so callers fall through to apt.
+  async function vendorChangelog(pkg, { discover = false } = {}) {
+    let source = null;
+    if (!hasVendorChangelog(pkg)) {
+      if (!discover) return null;
+      source = await discoveredSource(pkg);
+      if (!source) return null;
+    }
     const cand = candidateOf(pkg);
     try {
-      const keep = cand ? (v) => vercmp(v, cand) <= 0 : null;
-      const r = await vendorFetch(pkg, { keep });
+      const candEpoch = cand ? (parseVer(cand).epoch || 0) : 0;
+      const keep = cand ? (v) => vercmp(v, cand, candEpoch) <= 0 : null;
+      const r = await vendorFetch(pkg, source ? { keep, source } : { keep });
       if (!r || !r.changelog) return null;
       const ver = cand || r.newestVersion;
-      updatesRepo?.saveChangelog?.(pkg, ver, r.changelog);
-      updatesRepo?.saveReleaseDate?.(pkg, ver, parseChangelogReleaseDate(r.changelog));
+      // Store only notes that cover apt's candidate: a vendor page can lag
+      // behind its apt repo, and a stored copy is never fetched again.
+      const candUp = cand ? parseVer(cand).upstream : null;
+      const covers = !candUp || (r.versions || []).some((v) => cmpPart(parseVer(v).upstream, candUp) === 0);
+      if (covers) {
+        updatesRepo?.saveChangelog?.(pkg, ver, r.changelog);
+        updatesRepo?.saveReleaseDate?.(pkg, ver, parseChangelogReleaseDate(r.changelog));
+      }
       return { changelog: r.changelog, candidateVersion: ver, source: 'candidate', vendorUrl: r.url };
     } catch { return null; }
   }
@@ -444,8 +469,9 @@ export function createUpdatesCollector({ updatesRepo, vendorFetch = fetchVendorC
       const stored = updatesRepo?.getChangelog?.(pkg, cand);
       if (stored && stored.changelog) return { changelog: stored.changelog, candidateVersion: stored.candidateVersion || cand, source: 'candidate' };
       // 2) vendor release notes, ahead of a stored "no changelog" verdict
-      // (apt has nothing for these packages, so that verdict is expected).
-      const v = await vendorChangelog(pkg);
+      // (apt has nothing for these packages, so that verdict is expected);
+      // once apt has found nothing, a GitHub Homepage is tried too.
+      const v = await vendorChangelog(pkg, { discover: !!(stored && stored.none) });
       if (v) return v;
       if (stored && stored.none) return { changelog: '', candidateVersion: cand, source: 'none', none: true };
       // 3) range-fetch (cheap); store on success.
@@ -470,7 +496,11 @@ export function createUpdatesCollector({ updatesRepo, vendorFetch = fetchVendorC
     if (r && r.changelog) { updatesRepo?.saveChangelog?.(pkg, r.candidateVersion || candidateOf(pkg), r.changelog); updatesRepo?.saveReleaseDate?.(pkg, r.candidateVersion || candidateOf(pkg), parseChangelogReleaseDate(r.changelog)); }
     // record a sentinel when the package genuinely has no changelog (even after
     // the source-package fallback) so we don't re-download it every view.
-    else if (r && r.source === 'none') updatesRepo?.markNoChangelog?.(pkg, candidateOf(pkg));
+    else if (r && r.source === 'none') {
+      const d = await vendorChangelog(pkg, { discover: true });
+      if (d) return d;
+      updatesRepo?.markNoChangelog?.(pkg, candidateOf(pkg));
+    }
     return r;
   }
 
