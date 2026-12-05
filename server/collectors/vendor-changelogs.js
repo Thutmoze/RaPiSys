@@ -14,13 +14,26 @@
  *    Atom feed on github.com, not the REST API, so it does not use the
  *    shared 60/h unauthenticated API budget.
  *
- * Every source is one fixed HTTPS URL; package names never reach a URL
+ * Every source is a fixed HTTPS URL (Docker's engine page varies only by
+ * the candidate's major version); package names never reach a URL
  * except as a GitHub owner/repo taken from apt's own Homepage field.
  */
 
 const githubReleases = (repo, extra = {}) => ({
   url: `https://github.com/${repo}/releases.atom`, format: 'github-atom', source: 'github.com', ...extra,
 });
+
+const DOCKER = { maintainer: 'Docker <support@docker.com>' };
+const DOCKER_ENGINE = {
+  // apt's candidate is "5:29.10.1-1~debian.13~trixie"; the page is per major.
+  url: (candidate) => {
+    const m = String(candidate || '').replace(/^\d+:/, '').match(/^(\d{1,4})\./);
+    return m ? `https://docs.docker.com/engine/release-notes/${m[1]}.md` : null;
+  },
+  format: 'heading-version-md',
+  source: 'docs.docker.com',
+  ...DOCKER,
+};
 
 export const VENDOR_CHANGELOGS = {
   // Anthropic's apt repo ships only a copyright file. The official release
@@ -45,6 +58,17 @@ export const VENDOR_CHANGELOGS = {
   },
   // GitHub CLI's Homepage is cli.github.com, so discovery can't find it.
   gh: githubReleases('cli/cli', { maintainer: 'GitHub <opensource@github.com>' }),
+  // Docker's packages ship a stub changelog ("* Version: v29.10.1"), so the
+  // vendor notes replace it. Engine notes live in Docker's docs, one page per
+  // major version (`## 29.10.1` entries with dated Security/Bug fix sections,
+  // CVEs included); the plugins and containerd publish GitHub releases.
+  'docker-ce': DOCKER_ENGINE,
+  'docker-ce-cli': DOCKER_ENGINE,
+  'docker-ce-rootless-extras': DOCKER_ENGINE,
+  'containerd.io': githubReleases('containerd/containerd', DOCKER),
+  'docker-buildx-plugin': githubReleases('docker/buildx', DOCKER),
+  'docker-compose-plugin': githubReleases('docker/compose', DOCKER),
+  'docker-model-plugin': githubReleases('docker/model-runner', DOCKER),
 };
 
 export function hasVendorChangelog(pkg) {
@@ -99,8 +123,16 @@ function tidy(out) {
 export function markdownToDebianLines(lines) {
   const out = [];
   for (const raw of lines) {
-    const line = String(raw).replace(/\s+$/, '');
+    let line = String(raw).replace(/\s+$/, '')
+      .replace(/<[^>]+>/g, '')                       // inline HTML such as <em>
+      .replace(/^>\s?/, '')                          // blockquote marker
+      .replace(/^\[!([A-Z]+)\]$/, '$1:');            // GitHub-style alert label
     if (!line.trim()) { out.push(''); continue; }
+    // an indented line right after a bullet continues that bullet
+    if (/^\s{2,}\S/.test(line) && !/^\s*[*-]\s/.test(line) && out.length && /^\s+[*-] /.test(out[out.length - 1])) {
+      out.push(`${out[out.length - 1].match(/^\s+/)[0]}  ${plainInline(line.trim())}`);
+      continue;
+    }
     const section = line.match(/^\*\*([^*]+)\*\*\s*$/) || line.match(/^#{1,6}\s+(.*)$/);
     if (section) { out.push(`  [ ${plainInline(section[1]).trim()} ]`); continue; }
     const bullet = line.match(/^(\s*)[*-]\s+(.*)$/);
@@ -181,6 +213,34 @@ export function parseBoldVersionMarkdown(md) {
   return entries;
 }
 
+/**
+ * Heading-version Markdown (Docker's engine notes): `## X.Y.Z` starts an
+ * entry, a date (bare or wrapped in HTML such as <em>) in its first lines is
+ * the release date, `###` sub-headings are sections. Any other `##` heading
+ * ends the entry.
+ */
+export function parseHeadingVersionMarkdown(md) {
+  const entries = [];
+  let cur = null;
+  for (const line of String(md || '').replace(/\r\n?/g, '\n').split('\n')) {
+    const h2 = line.match(/^##\s+(.*?)\s*$/);
+    if (h2) {
+      const v = h2[1].replace(/^v/, '').match(/^(\d+(?:\.\d+)+)$/);
+      cur = v ? { version: v[1], date: null, lines: [] } : null;
+      if (cur) entries.push(cur);
+      continue;
+    }
+    if (!cur) continue;
+    if (!cur.date && !cur.lines.some((l) => l.trim() && !DATE_LINE_RE.test(l))) {
+      const d = line.match(DATE_LINE_RE);
+      if (d) { cur.date = d[1]; continue; }
+    }
+    cur.lines.push(line);
+  }
+  return entries;
+}
+const DATE_LINE_RE = /^\s*(?:<[^>]+>\s*)*(\d{4}-\d{2}-\d{2})\s*(?:<\/[^>]+>\s*)*$/;
+
 // RSS 2.0: items whose title matches cfg.titleRe (group 1 = version).
 export function parseRssReleases(xml, titleRe) {
   const out = [];
@@ -198,14 +258,17 @@ export function versionFromTag(tag) {
   return m ? m[1] : null;
 }
 
-// GitHub releases Atom feed (newest 10 releases).
+// Pre-release tags (rc, beta, ...) are not what apt installs.
+const PRERELEASE_RE = /(?:^|[-.~+_])(?:rc|beta|alpha|pre|preview|dev|nightly)\.?\d*$/i;
+
+// GitHub releases Atom feed (newest 10 releases), pre-releases skipped.
 export function parseGithubAtom(xml) {
   const out = [];
   for (const [, entry] of String(xml || '').matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) {
     const href = (entry.match(/<link\b[^>]*href="([^"]+)"/i) || [])[1] || '';
     const tag = decodeURIComponent((href.match(/\/releases\/tag\/([^/?#]+)/) || [])[1] || '') || xmlText(tagOf(entry, 'title'));
     const version = versionFromTag(tag);
-    if (!version) continue;
+    if (!version || PRERELEASE_RE.test(version)) continue;
     const date = isoDay(xmlText(tagOf(entry, 'updated')));
     out.push({ version, date, body: htmlToDebianLines(xmlText(tagOf(entry, 'content'))) });
   }
@@ -214,6 +277,7 @@ export function parseGithubAtom(xml) {
 
 function readEntries(cfg, text) {
   if (cfg.format === 'bold-version-md') return parseBoldVersionMarkdown(text).map((e) => ({ version: e.version, date: e.date, body: markdownToDebianLines(e.lines) }));
+  if (cfg.format === 'heading-version-md') return parseHeadingVersionMarkdown(text).map((e) => ({ version: e.version, date: e.date, body: markdownToDebianLines(e.lines) }));
   if (cfg.format === 'rss') return parseRssReleases(text, cfg.titleRe);
   if (cfg.format === 'github-atom') return parseGithubAtom(text);
   return [];
@@ -248,22 +312,38 @@ export function entriesToDebianChangelog(entries, { pkg, maintainer, source }) {
   }).join('\n').replace(/\n+$/, '\n');
 }
 
+// Numeric compare of dotted versions ("2.4.10" > "2.4.9"); suffixes ignored.
+export function compareDotted(a, b) {
+  const pa = String(a).split(/[^0-9.]/)[0].split('.').map(Number);
+  const pb = String(b).split(/[^0-9.]/)[0].split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
 /**
  * Fetch and convert release notes. `source` overrides the registry (used for
  * discovered GitHub repos). `keep(version)` filters entries (the collector
  * drops versions newer than apt's candidate); `limit` caps the count.
  * Resolves to { changelog, versions, url } or null when no entry is usable.
  */
-export async function fetchVendorChangelog(pkg, { source = null, fetchImpl = globalThis.fetch, keep = null, limit = 30, timeoutMs = 15000 } = {}) {
+export async function fetchVendorChangelog(pkg, { source = null, candidate = null, fetchImpl = globalThis.fetch, keep = null, limit = 30, timeoutMs = 15000 } = {}) {
   const cfg = source || VENDOR_CHANGELOGS[pkg];
   if (!cfg || typeof fetchImpl !== 'function') return null;
-  const res = await fetchImpl(cfg.url, { signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'text/markdown, application/rss+xml, application/atom+xml, text/xml;q=0.9, text/plain;q=0.8' } });
+  // a URL can depend on apt's candidate (Docker: one page per major version)
+  const url = typeof cfg.url === 'function' ? cfg.url(candidate) : cfg.url;
+  if (!url) return null;
+  const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'text/markdown, application/rss+xml, application/atom+xml, text/xml;q=0.9, text/plain;q=0.8' } });
   if (!res || !res.ok) throw new Error(`release notes fetch failed (HTTP ${res ? res.status : '?'})`);
   const text = await res.text();
   if (text.length > 8 * 1024 * 1024) throw new Error('release notes too large');
-  let entries = readEntries(cfg, text);
+  // newest first by version: feeds can interleave release branches
+  // (containerd publishes 2.4.x and 2.3.x side by side)
+  let entries = readEntries(cfg, text).sort((a, b) => compareDotted(b.version, a.version));
   if (keep) entries = entries.filter((e) => keep(e.version));
   entries = entries.slice(0, limit);
   if (!entries.length) return null;
-  return { changelog: entriesToDebianChangelog(entries, { pkg, ...cfg }), versions: entries.map((e) => e.version), newestVersion: entries[0].version, url: cfg.url };
+  return { changelog: entriesToDebianChangelog(entries, { pkg, ...cfg }), versions: entries.map((e) => e.version), newestVersion: entries[0].version, url };
 }

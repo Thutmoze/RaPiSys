@@ -9,6 +9,9 @@
 import { agentCall, agentConfigured } from '../core/agent-client.js';
 import { hasVendorChangelog, discoverSource, fetchVendorChangelog } from './vendor-changelogs.js';
 
+// Header of a changelog converted from vendor notes (vendor-changelogs.js).
+const VENDOR_MARK_RE = /^\S+ \([^)]+\) stable; release notes from /m;
+
 // --- Debian version comparison (dpkg algorithm, sufficient subset) ----------
 function parseVer(v) {
   v = String(v || '').trim();
@@ -446,7 +449,7 @@ export function createUpdatesCollector({ updatesRepo, vendorFetch = fetchVendorC
     try {
       const candEpoch = cand ? (parseVer(cand).epoch || 0) : 0;
       const keep = cand ? (v) => vercmp(v, cand, candEpoch) <= 0 : null;
-      const r = await vendorFetch(pkg, source ? { keep, source } : { keep });
+      const r = await vendorFetch(pkg, source ? { keep, source, candidate: cand } : { keep, candidate: cand });
       if (!r || !r.changelog) return null;
       const ver = cand || r.newestVersion;
       // Store only notes that cover apt's candidate: a vendor page can lag
@@ -467,7 +470,10 @@ export function createUpdatesCollector({ updatesRepo, vendorFetch = fetchVendorC
       const cand = candidateOf(pkg);
       // 1) DB cache first — any prior successful fetch (range or full download).
       const stored = updatesRepo?.getChangelog?.(pkg, cand);
-      if (stored && stored.changelog) return { changelog: stored.changelog, candidateVersion: stored.candidateVersion || cand, source: 'candidate' };
+      // a registry package's stored copy counts only if it came from the
+      // vendor (Docker's own stub changelog is what the notes replace)
+      const usable = stored && stored.changelog && (!hasVendorChangelog(pkg) || VENDOR_MARK_RE.test(stored.changelog));
+      if (usable) return { changelog: stored.changelog, candidateVersion: stored.candidateVersion || cand, source: 'candidate' };
       // 2) vendor release notes, ahead of a stored "no changelog" verdict
       // (apt has nothing for these packages, so that verdict is expected);
       // once apt has found nothing, a GitHub Homepage is tried too.

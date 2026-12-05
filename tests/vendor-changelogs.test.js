@@ -4,10 +4,18 @@
  * changelog (claude.com/docs/cowork/changelog.md): an announcement block, then
  * one `**vX.Y.Z**` block per release with an ISO date and bold sections.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+
+// The collector talks to the host agent; here it is "configured" but must not
+// be reached, proving the vendor notes are used instead.
+vi.mock('../server/core/agent-client.js', () => ({
+  agentConfigured: () => true,
+  agentCall: async (op) => { throw new Error(`agent not expected: ${op}`); },
+}));
 import {
   parseBoldVersionMarkdown, markdownToDebianLines, entriesToDebianChangelog, fetchVendorChangelog, hasVendorChangelog,
   parseRssReleases, parseGithubAtom, htmlToDebianLines, discoverSource, versionFromTag, VENDOR_CHANGELOGS,
+  parseHeadingVersionMarkdown, compareDotted,
 } from '../server/collectors/vendor-changelogs.js';
 import { createUpdatesCollector, newerThanInstalledWindow } from '../server/collectors/updates.js';
 
@@ -135,8 +143,8 @@ describe('updates collector uses vendor notes', () => {
 
   it('falls back to the agent when the fetch fails', async () => {
     const c = createUpdatesCollector({ updatesRepo: repo('18.19841.1'), vendorFetch: async () => { throw new Error('offline'); } });
-    // no agent configured in tests: the normal path reports that, proving the fall-through
-    await expect(c.changelogFull('claude-desktop')).rejects.toThrow(/host agent required/);
+    // the normal apt path is reached, proving the fall-through
+    await expect(c.changelogFull('claude-desktop')).rejects.toThrow(/agent not expected: apt\.changelogFull/);
   });
 });
 
@@ -242,5 +250,93 @@ describe('tailscale through the collector', () => {
     const r = await createUpdatesCollector({ updatesRepo, vendorFetch }).changelogFull('tailscale');
     expect(r.changelog).toMatch(/\(1\.106\.4\)/);      // still shown
     expect(saved.tailscale).toBeUndefined();            // but not cached
+  });
+});
+
+// Shape of docs.docker.com/engine/release-notes/29.md.
+const ENGINE_MD = `# Docker Engine version 29 release notes
+
+## 29.10.1
+
+<em class="text-gray-400 italic dark:text-gray-500">2026-11-24</em>
+
+### Security
+
+- **CVE-2026-135844** Fix unbounded reads when parsing ID mapping files  
+  [GHSA-ffh6-8jcg-cjmw](https://github.com/moby/sys/security/advisories/GHSA-ffh6-8jcg-cjmw)
+
+### Networking
+
+> [!WARNING]
+> Pulls from local registries may fail.
+
+- Fix \`docker network rm\`. [moby/moby#1](https://github.com/moby/moby/pull/1)
+
+## 29.10.0
+
+<em>2026-11-16</em>
+
+### New
+
+- Something new.
+
+## Older releases
+
+- not an entry
+`;
+
+const DOCKER_ATOM = (tags) => `<feed>${tags.map((t, i) => `<entry><updated>2026-11-${String(20 - i).padStart(2, '0')}T00:00:00Z</updated>
+<link rel="alternate" type="text/html" href="https://github.com/containerd/containerd/releases/tag/${t}"/><title>${t}</title>
+<content type="html">&lt;p&gt;notes ${t}&lt;/p&gt;</content></entry>`).join('')}</feed>`;
+
+describe('docker', () => {
+  it('reads the engine notes page', () => {
+    const e = parseHeadingVersionMarkdown(ENGINE_MD);
+    expect(e.map((x) => [x.version, x.date])).toEqual([['29.10.1', '2026-11-24'], ['29.10.0', '2026-11-16']]);
+    expect(e[1].lines.join('\n')).not.toMatch(/not an entry/);
+  });
+
+  it('picks the engine page from the candidate major and keeps CVEs', async () => {
+    let url;
+    const r = await fetchVendorChangelog('docker-ce', {
+      candidate: '5:29.10.1-1~debian.13~trixie',
+      fetchImpl: async (u) => { url = u; return { ok: true, status: 200, text: async () => ENGINE_MD }; },
+    });
+    expect(url).toBe('https://docs.docker.com/engine/release-notes/29.md');
+    expect(r.changelog).toMatch(/^ {2}\[ Security \]$/m);
+    expect(r.changelog).toMatch(/^ {2}\* CVE-2026-135844 Fix unbounded reads when parsing ID mapping files$/m);
+    expect(r.changelog).toMatch(/^ {4}GHSA-ffh6-8jcg-cjmw$/m);
+    expect(r.changelog).toMatch(/^ {2}WARNING:$/m);
+    expect(r.changelog).toMatch(/^ -- Docker <support@docker\.com> {2}Tue, 24 Nov 2026 00:00:00 \+0000$/m);
+  });
+
+  it('fetches nothing without a candidate for the engine page', async () => {
+    expect(await fetchVendorChangelog('docker-ce', { fetchImpl: async () => { throw new Error('no fetch expected'); } })).toBeNull();
+  });
+
+  it('sorts interleaved branches and skips pre-releases', async () => {
+    const r = await fetchVendorChangelog('containerd.io', {
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => DOCKER_ATOM(['v2.4.3', 'v2.3.8', 'v2.5.0-rc.1', 'v2.4.2', 'api/v1.10.0-beta.2']) }),
+    });
+    expect(r.versions).toEqual(['2.4.3', '2.4.2', '2.3.8']);
+    expect(compareDotted('2.4.10', '2.4.9')).toBe(1);
+  });
+
+  it('replaces a stored Docker stub with the vendor notes', async () => {
+    const saved = {};
+    const updatesRepo = {
+      getCache: () => ({ updates: [{ package: 'docker-ce', installed: '5:29.10.0-1~debian.13~trixie', candidate: '5:29.10.1-1~debian.13~trixie' }] }),
+      getChangelog: () => ({ candidateVersion: '29.10.1-1~debian.13~trixie', changelog: 'docker-ce (5:29.10.1-1~debian.13~trixie) trixie; urgency=low\n  * Version: v29.10.1\n' }),
+      saveChangelog: (pkg, cand, cl) => { saved[pkg] = { cand, cl }; }, saveReleaseDate: () => {},
+    };
+    const vendorFetch = (pkg, opts) => fetchVendorChangelog(pkg, { ...opts, fetchImpl: async () => ({ ok: true, status: 200, text: async () => ENGINE_MD }) });
+    const c = createUpdatesCollector({ updatesRepo, vendorFetch });
+    const r = await c.changelog('docker-ce');   // the view's first call
+    expect(r.changelog).toMatch(/^docker-ce \(29\.10\.1\) stable; release notes from docs\.docker\.com$/m);
+    // the new entry is 29.10.1 only: 29.10.0 is what's installed
+    const win = newerThanInstalledWindow(r.changelog, '5:29.10.0-1~debian.13~trixie', '5:29.10.1-1~debian.13~trixie');
+    expect(win).toMatch(/\(29\.10\.1\)/);
+    expect(win).not.toMatch(/\(29\.10\.0\)/);
+    expect(saved['docker-ce'].cand).toBe('5:29.10.1-1~debian.13~trixie');
   });
 });
